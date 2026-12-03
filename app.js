@@ -2,13 +2,14 @@
 // Everything runs on the device. The PDF is never uploaded.
 import './vendor/polyfills.js';
 import * as pdfjsLib from './vendor/pdf.min.js';
-import { NZ_DATES, TIMELINE, REGS_MODS, TOPICS, BUILT_IN_AMENDMENTS, HIGHLIGHTS } from './changes.js?v=14';
-import { GUIDES } from './guides.js?v=14';
+import { NZ_DATES, TIMELINE, REGS_MODS, TOPICS, BUILT_IN_AMENDMENTS, HIGHLIGHTS } from './changes.js?v=16';
+import { GUIDES } from './guides.js?v=16';
+import { ENDORSEMENTS, ENDORSEMENT_SOURCES, ENDORSEMENTS_UPDATED } from './endorsements.js?v=16';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.shim.js', import.meta.url).href;
 const STD_FONTS = new URL('./vendor/standard_fonts/', import.meta.url).href;
 const ANALYSIS_VERSION = 10;
-const APP_VERSION = '14 (24 Sep 2026)';
+const APP_VERSION = '16 (3 Dec 2026)';
 const UA = navigator.userAgent || '';
 const IOS = /iP(hone|ad|od)/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const SAFARI = IOS || (/Safari\//.test(UA) && !/Chrome|Chromium|CriOS|FxiOS|Edg\//.test(UA));
@@ -795,6 +796,7 @@ function selectTab(tab, { open = true } = {}) {
   if (isPhone() && open) openDrawer();
   if (tab === 'zs' && !$('#p-zs').children.length) renderZs();
   if (tab === 'guides' && !$('#p-guides').children.length) renderGuides();
+  if (tab === 'endo') renderEndo();
   if (tab === 'contents') requestAnimationFrame(() => scrollPanelTo($('#p-contents .row.current')));
 }
 $$('#tabs .tab').forEach(b => b.onclick = () => selectTab(b.dataset.tab));
@@ -1509,7 +1511,8 @@ function updateNotice() {
   document.body.classList.toggle('sub-doc', !!S.parent);
   if (S.parent) {
     n.hidden = false;
-    n.innerHTML = `<span class="tag amd">Amendment PDF</span><span class="nt">${esc(S.name)}</span><button class="btn" id="ntBack">← Back to the Standard</button>`;
+    const badge = S.subKind === 'endorsement' ? `<span class="tag endo" style="background:${esc(endoColor(S.subBadge))}">${esc(endoShort(S.subBadge))}</span>` : `<span class="tag amd">Amendment PDF</span>`;
+    n.innerHTML = `${badge}<span class="nt">${esc(S.name)}</span><button class="btn" id="ntBack">← Back to the Standard</button>`;
     $('#ntBack').onclick = backToMain; return;
   }
   const p = S.current;
@@ -1633,7 +1636,7 @@ function renderChanges() {
   const el = $('#p-changes'); if (!el) return;
   let html = '';
   if (S.parent) {
-    html += `<div class="ch-intro"><h2>Amendment PDF</h2><p>You're viewing <b>${esc(S.name)}</b>. Go back to the Standard to see the quick reference.</p><div class="btnrow" style="padding:0"><button class="btn primary" id="chBack">← Back to the Standard</button></div></div>`;
+    html += `<div class="ch-intro"><h2>${S.subKind === 'endorsement' ? 'Endorsement document' : 'Amendment PDF'}</h2><p>You're viewing <b>${esc(S.name)}</b>. Go back to the Standard to see the quick reference.</p><div class="btnrow" style="padding:0"><button class="btn primary" id="chBack">← Back to the Standard</button></div></div>`;
     el.innerHTML = html; $('#chBack').onclick = backToMain; return;
   }
   const dl = daysUntil(NZ_DATES.mandatory);
@@ -1903,12 +1906,249 @@ async function checkUpdates(manual) {
   showUpdateBar(); renderChanges();
   if (manual && UPD && !pendingAlerts().length) toast('You’re up to date');
 }
+
+/* ================================================================== ENDORSEMENTS
+   EWRB endorsed registration classes. Pick the ones you hold; each gets its own shelf of PDFs.
+   Every PDF is indexed when it's added (contents, tables, index, search), stored on this device,
+   and opens in the full reader with a "Back to the Standard" bar.                           */
+const endo = { held: prefs.get('endoHeld', []), custom: prefs.get('endoCustom', []), sel: prefs.get('endoSel', null), editing: false, cache: new Map(), q: '', view: prefs.get('endoView', 'contents'), tq: '' };
+const allEndos = () => [...ENDORSEMENTS, ...endo.custom.map(c => ({ docs: [], suggest: '', scope: 'An endorsement you added yourself.', color: '#6741D9', ...c, custom: true }))];
+const endoById = id => allEndos().find(e => e.id === id);
+const endoColor = id => endoById(id)?.color || '#6741D9';
+const endoShort = id => endoById(id)?.short || endoById(id)?.name || 'Endorsement';
+async function endoDocs(eid) {
+  const all = await db.all('files');
+  return all.filter(f => (f.value.endorsements || []).includes(eid)).map(f => ({ id: f.key, ...f.value })).sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name));
+}
+async function endoAnalysis(id) {
+  if (endo.cache.has(id)) return endo.cache.get(id);
+  const A = await db.get('analysis', id); if (!A) return null;
+  const pageText = A.lines.map(L => L.map(l => norm1(l.t)).join(' ') + ' ');
+  const lineStarts = A.lines.map(L => { let n = 0; return L.map(l => { const st = n; n += norm1(l.t).length + 1; return st; }); });
+  const v = { A, pageText, lineStarts, contents: docContents(A), tables: docTables(A) };
+  endo.cache.set(id, v); return v;
+}
+function docTitle(A, filename) {
+  const L = (A.lines || []).slice(0, 4).flat().map(l => l.t);
+  for (let k = 0; k < L.length; k++) {
+    const m = L[k].match(/^((?:AS\/NZS|AS|NZS|IEC|ISO)\s*(?:IEC\s*)?\d[\d.]*(?:[:.]\s?\d{4})?(?:\s*\(?[A-Z]+\)?)?)\s*(.*)$/);
+    if (m) {
+      let title = m[2];
+      if (title.length < 8) for (let j = k + 1; j < Math.min(L.length, k + 4); j++) { if (/^[A-Z][A-Za-z ,&()\-–—/]{6,}$/.test(L[j]) && !/^(STANDARDS|COPYRIGHT|PREFACE|CONTENTS)/i.test(L[j])) { title = (title ? title + ' ' : '') + L[j]; if (title.length > 25) break; } }
+      return clean(m[1].replace(/\s+/g, ' ') + (title ? ' — ' + titleCase(title) : '')).slice(0, 120);
+    }
+  }
+  return filename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ');
+}
+function docPageOf(A, label) { const i = (A.labels || []).indexOf(String(label)); if (i >= 0) return i; const n = +label; return Number.isInteger(n) && n >= 1 && n <= A.n ? n - 1 : 0; }
+function docContents(A) {
+  const out = [];
+  for (const e of A.toc || []) {
+    if (e.kind === 'label') continue;
+    if (e.kind === 'clause' && (e.level || 0) > 1) continue;
+    const hit = e.kind === 'section' ? A.sections?.[e.id] : e.kind === 'appendix' ? A.appendices?.[e.id] : e.kind === 'clause' ? A.clauses?.[e.id] : null;
+    const p = hit ? hit.p : docPageOf(A, e.page), y = hit ? hit.y : 0;
+    out.push({ num: e.kind === 'section' ? 'S' + e.id : e.id || '', title: e.title, p, y, level: e.kind === 'clause' ? 1 : 0 });
+  }
+  if (!out.length) for (let p = 0; p < A.n; p++) for (const h of A.heads?.[p] || []) {
+    const depth = /^Section|^Appendix/.test(h.id) ? 0 : h.id.split('.').length - 1;
+    if (depth <= 1) out.push({ num: h.id.replace(/^Section /, 'S').replace(/^Appendix /, 'App '), title: h.title, p, y: h.y, level: depth });
+  }
+  return out;
+}
+function docTables(A) {
+  const seen = new Set(), out = [];
+  const tidy = t => clean(String(t || '').replace(/^[\s:–—-]+/, ''));
+  for (const e of A.tableList || []) {
+    if (seen.has(e.id)) continue; seen.add(e.id);
+    const f = A.tables?.[e.id];
+    out.push({ id: e.id, title: tidy(e.title || f?.title), p: f ? f.p : docPageOf(A, e.page), y: f ? f.y : 0 });
+  }
+  for (const [id, f] of Object.entries(A.tables || {})) if (!seen.has(id)) out.push({ id, title: tidy(f.title), p: f.p, y: f.y });
+  out.sort((a, b) => idSort(a.id, b.id));
+  return out;
+}
+function ctxIn(A, p, y) {
+  for (let q = p; q >= 0 && q >= p - 30; q--) { const hs = (A.heads?.[q] || []).filter(h => q < p || h.y <= y + 2); if (hs.length) return hs[hs.length - 1]; }
+  return null;
+}
+async function renderEndo() {
+  const el = $('#p-endo'); if (!el) return;
+  const held = endo.held.filter(id => endoById(id));
+  if (!held.includes(endo.sel)) endo.sel = held[0] || null;
+  if (!held.length) endo.editing = true;   // first visit: stay on the picker until Done
+  let html = `<div class="en-head"><h2>Endorsements</h2><p>EWRB’s endorsed registration classes. Add the documents for each endorsement you hold. Each PDF gets its own contents list, tables list and search, and opens in the full reader.</p></div>`;
+  if (!held.length || endo.editing) {
+    html += `<div class="group-h">Which endorsements do you hold?</div><div class="en-pick">` + allEndos().map(e => `<label class="en-opt" style="--ec:${e.color}"><input type="checkbox" data-hold="${esc(e.id)}"${endo.held.includes(e.id) ? ' checked' : ''}><span class="en-dot"></span><span><b>${esc(e.name)}</b><small>${esc(e.scope)}</small></span>${e.custom ? `<button class="mini" data-rmcustom="${esc(e.id)}" aria-label="Remove ${esc(e.name)}">${icon('trash')}</button>` : ''}</label>`).join('') + `</div>
+      <div class="en-add"><input id="enNewName" placeholder="Add another endorsement (name)" aria-label="New endorsement name"><button class="btn" id="enNewAdd">${icon('plus')}Add</button></div>
+      <div class="btnrow"><button class="btn primary" id="enDone">Done</button></div>`;
+    html += `<p class="fine" style="padding:8px 16px">Endorsements apply to Electricians, EAS, EST and Electrical Installers from their first licence renewal on or after 1 September 2026, and to other classes now. List checked ${esc(ENDORSEMENTS_UPDATED)}. Sources: ${ENDORSEMENT_SOURCES.map(s2 => `<a href="${esc(s2.url)}" target="_blank" rel="noopener">${esc(s2.label)}</a>`).join(' · ')}</p>`;
+    el.innerHTML = html; return;
+  }
+  html += `<div class="en-chips" role="tablist">${held.map(id => { const e = endoById(id); return `<button role="tab" data-esel="${esc(id)}" aria-selected="${id === endo.sel}" style="--ec:${e.color}"><i></i>${esc(e.name)}</button>`; }).join('')}<button class="en-edit" id="enEdit">${icon('edit')}Edit</button></div>`;
+  const e = endoById(endo.sel);
+  const docs = await endoDocs(e.id);
+  html += `<section class="en-card" style="--ec:${e.color}"><h3>${esc(e.name)}</h3><p>${esc(e.scope)}</p>${e.docs?.length ? `<ul class="en-links">${e.docs.map(d => `<li><a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.label)}</a></li>`).join('')}</ul>` : ''}${e.suggest ? `<p class="fine">${esc(e.suggest)}</p>` : ''}</section>`;
+  html += `<div class="en-search"><input class="filter" id="endoQ" placeholder="Search ${esc(e.short || e.name)} documents" aria-label="Search this endorsement's documents" value="${esc(endo.q)}"${docs.length ? '' : ' disabled'}></div><div id="endoRes"></div>`;
+  let tabCount = 0; for (const d of docs) tabCount += (await endoAnalysis(d.id))?.tables.length || 0;
+  html += `<div class="en-seg" role="tablist" aria-label="View"><button role="tab" data-eview="contents" aria-selected="${endo.view !== 'tables'}">${icon('list')}Contents</button><button role="tab" data-eview="tables" aria-selected="${endo.view === 'tables'}">${icon('table')}Tables <span class="count">${tabCount}</span></button></div>`;
+  if (endo.view === 'tables' && docs.length) {
+    html += `<div class="en-search"><input class="filter" id="endoTF" placeholder="Filter tables by number or words" aria-label="Filter tables" value="${esc(endo.tq)}"></div><div id="endoTabs"></div>`;
+    html += `<div class="btnrow"><button class="btn" id="enAddDoc">${icon('plus')}Add PDF to ${esc(e.short || e.name)}</button><input type="file" id="enFile" accept="application/pdf,.pdf" multiple hidden></div><p class="fine" id="enStatus" aria-live="polite" style="padding:0 16px"></p>`;
+    el.innerHTML = html;
+    await drawEndoTables(endo.tq);
+    if (endo.q) endoSearch(endo.q);
+    return;
+  }
+  html += `<div class="group-h">Documents <span class="count">${docs.length}</span></div>`;
+  if (!docs.length) html += `<p class="hint">No documents yet. Add the PDFs you use for this work, such as standards you’ve bought, codes of practice or guides.</p>`;
+  for (const d of docs) {
+    const a = await endoAnalysis(d.id);
+    const items = a?.contents || [];
+    html += `<div class="en-doc" data-doc="${esc(d.id)}"><div class="en-doc-h"><span class="en-ic">${icon('file')}</span><button class="go" data-open="${esc(d.id)}"><b>${esc(d.title || d.name)}</b><span>${a ? a.A.n + ' pages' + (a.tables.length ? ` · ${a.tables.length} table${a.tables.length === 1 ? '' : 's'}` : '') : ''} · added ${new Date(d.added).toLocaleDateString()}</span></button><button class="mini" data-rmdoc="${esc(d.id)}" aria-label="Remove document">${icon('trash')}</button></div>
+      <details><summary>Contents <span class="count">${items.length}</span></summary>${items.length ? items.map((c, k) => `<button class="row en-row${c.level ? ' sub' : ''}" data-goc="${esc(d.id)}" data-k="${k}">${c.num ? `<span class="num">${esc(c.num)}</span>` : ''}<span class="ttl">${esc(c.title)}</span><span class="pg">${esc(a.A.labels?.[c.p] || c.p + 1)}</span></button>`).join('') : `<p class="hint">No contents list found in this PDF. Use the search above, or open it and use the reader’s Search.</p>`}</details></div>`;
+  }
+  html += `<div class="btnrow"><button class="btn primary" id="enAddDoc">${icon('plus')}Add PDF to ${esc(e.short || e.name)}</button><input type="file" id="enFile" accept="application/pdf,.pdf" multiple hidden></div><p class="fine" id="enStatus" aria-live="polite" style="padding:0 16px"></p>`;
+  html += `<p class="fine" style="padding:10px 16px">Documents are stored only on this device. Standards are licensed to you by Standards NZ, so keep to the terms your copy came with.</p>`;
+  el.innerHTML = html;
+  if (endo.q) endoSearch(endo.q);
+}
+async function addEndoDocs(files, eid) {
+  const say = t => { const b = $('#enStatus'); if (b) b.textContent = t; };
+  let n = 0;
+  for (const file of files) {
+    say(`Reading ${file.name}…`);
+    let pdf;
+    try { pdf = await pdfjsLib.getDocument(pdfOpts(new Uint8Array(await file.arrayBuffer()))).promise; }
+    catch (e) { toast(`${file.name} couldn’t be opened as a PDF`); continue; }
+    const id = pdf.fingerprints[0] + ':' + pdf.numPages;
+    const existing = await db.get('files', id);
+    if (existing) {
+      existing.endorsements = [...new Set([...(existing.endorsements || []), eid])];
+      await db.put('files', id, existing); pdf.destroy(); n++; continue;
+    }
+    const savedApx = S._apx;
+    let A;
+    try { A = await analyse(pdf, f => say(`Indexing ${file.name}… ${Math.round(f * 100)}%`), id + ':partial'); }
+    catch (e) { diag('endorsement index', e); toast('Indexing stopped: ' + (e?.message || e)); pdf.destroy(); continue; }
+    finally { S._apx = savedApx; }
+    pdf.destroy();
+    await db.put('analysis', id, A); db.del('analysis', id + ':partial');
+    await db.put('files', id, { name: file.name, size: file.size, blob: new Blob([file], { type: 'application/pdf' }), added: Date.now(), endorsements: [eid], title: docTitle(A, file.name) });
+    endo.cache.delete(id); n++;
+  }
+  say('');
+  if (n) toast(`${n} document${n === 1 ? '' : 's'} added to ${endoById(eid)?.name}`, 3000);
+  renderEndo();
+}
+async function drawEndoTables(q) {
+  endo.tq = q; const box = $('#endoTabs'); if (!box) return;
+  const terms = parseTerms(q || '');
+  const docs = await endoDocs(endo.sel);
+  let html = '', shown = 0, any = 0;
+  for (const d of docs) {
+    const a = await endoAnalysis(d.id); if (!a) continue;
+    any += a.tables.length;
+    const rows = a.tables.map((t, k) => ({ t, k })).filter(({ t }) => {
+      if (!terms.length) return true;
+      const hay = norm1('table ' + t.id + ' t' + t.id + ' ' + t.title);
+      return terms.every(w => hay.includes(w));
+    });
+    if (!rows.length) continue;
+    shown += rows.length;
+    html += `<div class="en-res-doc">${esc(d.title || d.name)} <span class="count">· ${rows.length} table${rows.length === 1 ? '' : 's'}</span></div>`;
+    html += rows.map(({ t, k }) => `<button class="row en-row en-trow" data-got="${esc(d.id)}" data-k="${k}"><span class="num">${esc(t.id)}</span><span class="ttl">${esc(t.title || 'Table ' + t.id)}</span><span class="pg">${esc(a.A.labels?.[t.p] || t.p + 1)}</span></button>`).join('');
+  }
+  box.innerHTML = shown ? html : any
+    ? `<p class="hint">No tables match “${esc(q)}”.</p>`
+    : `<p class="hint">No tables found in these PDFs. Tables are picked up from a “List of tables” page or from captions such as “TABLE 2.1”. Use the search above to find one by its words.</p>`;
+}
+async function openEndoDoc(id, goto) {
+  const rec = await db.get('files', id); if (!rec) { toast('That document is no longer on this device'); return; }
+  closeDrawer(true);
+  await openBlob(rec.blob, rec.name, false, { parent: mainId() || null, goto, label: rec.title || rec.name, kind: 'endorsement', badge: endo.sel });
+}
+let endoQT = 0;
+async function endoSearch(q) {
+  endo.q = q; const box = $('#endoRes'); if (!box) return;
+  const terms = parseTerms(q).filter(t => t.length >= 2 || /\d/.test(t));
+  if (!terms.length) { box.innerHTML = ''; return; }
+  const docs = await endoDocs(endo.sel);
+  let html = '', total = 0;
+  for (const d of docs) {
+    const a = await endoAnalysis(d.id); if (!a) continue;
+    const hits = [];
+    a.pageText.forEach((txt, p) => { const hs = terms.map(t => findAll(txt, t)); if (hs.every(h => h.length)) hits.push({ p, pos: hs[0][0], count: hs.reduce((x, h) => x + h.length, 0) }); });
+    if (!hits.length) continue;
+    total += hits.length;
+    html += `<div class="en-res-doc">${esc(d.title || d.name)} <span class="count">· ${hits.length} page${hits.length === 1 ? '' : 's'}</span></div>`;
+    for (const h of hits.slice(0, 12)) {
+      const st = a.lineStarts[h.p]; let li = 0; while (li + 1 < st.length && st[li + 1] <= h.pos) li++;
+      const line = a.A.lines[h.p][li];
+      const orig = a.A.lines[h.p].map(l => l.t).join(' ') + ' ';
+      const from = Math.max(0, h.pos - 50), sn = orig.slice(from, h.pos + 130).replace(/(?:\s?\.){4,}\s?/g, ' … ');
+      const low = norm1(sn); const marks = [];
+      for (const t of terms) for (const k of findAll(low, t)) marks.push([k, k + t.length]);
+      marks.sort((x, y) => x[0] - y[0]);
+      let out = '', last = 0; for (const [x, y] of marks) { if (x < last) continue; out += esc(sn.slice(last, x)) + '<mark>' + esc(sn.slice(x, y)) + '</mark>'; last = y; }
+      out += esc(sn.slice(last));
+      const c = ctxIn(a.A, h.p, line?.y ?? 0);
+      html += `<button class="res" data-goto-doc="${esc(d.id)}" data-p="${h.p}" data-y="${line ? line.y : 0}"><div class="ctx">${c ? `<span class="num">${esc(c.id)}</span><span>${esc(c.title.slice(0, 60))}</span>` : '<span>—</span>'}<span class="pg">p. ${esc(a.A.labels?.[h.p] || h.p + 1)}</span></div><div class="snip">${from > 0 ? '…' : ''}${out}…</div></button>`;
+    }
+    if (hits.length > 12) html += `<p class="hint">${hits.length - 12} more pages. Open the document and use Search for all results.</p>`;
+  }
+  box.innerHTML = total ? html : `<p class="hint">No matches in these documents.</p>`;
+}
+$('#p-endo').addEventListener('input', e => {
+  if (e.target.id === 'endoTF') { drawEndoTables(e.target.value); return; }
+  if (e.target.id === 'endoQ') { clearTimeout(endoQT); const v = e.target.value; endoQT = setTimeout(() => endoSearch(v), 200); }
+});
+$('#p-endo').addEventListener('change', e => {
+  const cb = e.target.closest('[data-hold]'); if (!cb) return;
+  const id = cb.dataset.hold;
+  endo.held = cb.checked ? [...new Set([...endo.held, id])] : endo.held.filter(x => x !== id);
+  prefs.set('endoHeld', endo.held);
+  if (cb.checked) { endo.sel = id; prefs.set('endoSel', id); }
+});
+$('#p-endo').addEventListener('click', async e => {
+  const t = e.target;
+  if (t.closest('#enEdit')) { endo.editing = true; renderEndo(); return; }
+  if (t.closest('#enDone')) { if (!endo.held.some(id => endoById(id))) { toast('Tick at least one endorsement, or add your own'); return; } endo.editing = false; renderEndo(); return; }
+  if (t.closest('#enNewAdd')) {
+    const name = clean($('#enNewName').value); if (!name) { $('#enNewName').focus(); return; }
+    const id = 'custom-' + uid();
+    endo.custom.push({ id, name, short: name.length > 14 ? name.slice(0, 13) + '…' : name, color: HL_COLORS[(endo.custom.length + 5) % HL_COLORS.length] });
+    endo.held.push(id); prefs.set('endoCustom', endo.custom); prefs.set('endoHeld', endo.held); renderEndo(); return;
+  }
+  const rc = t.closest('[data-rmcustom]');
+  if (rc) { e.preventDefault(); const id = rc.dataset.rmcustom; endo.custom = endo.custom.filter(c => c.id !== id); endo.held = endo.held.filter(x => x !== id); prefs.set('endoCustom', endo.custom); prefs.set('endoHeld', endo.held); renderEndo(); return; }
+  const sel = t.closest('[data-esel]'); if (sel) { endo.sel = sel.dataset.esel; prefs.set('endoSel', endo.sel); endo.q = ''; endo.tq = ''; renderEndo(); return; }
+  if (t.closest('#enAddDoc')) { $('#enFile').click(); return; }
+  const op = t.closest('[data-open]'); if (op) { openEndoDoc(op.dataset.open, null); return; }
+  const gc = t.closest('[data-goc]');
+  if (gc) { const a = await endoAnalysis(gc.dataset.goc); const c = a?.contents[+gc.dataset.k]; if (c) openEndoDoc(gc.dataset.goc, { p: c.p, y: c.y, label: c.title }); return; }
+  const ev = t.closest('[data-eview]'); if (ev) { endo.view = ev.dataset.eview; prefs.set('endoView', endo.view); renderEndo(); return; }
+  const gt = t.closest('[data-got]');
+  if (gt) { const a = await endoAnalysis(gt.dataset.got); const c = a?.tables[+gt.dataset.k]; if (c) openEndoDoc(gt.dataset.got, { p: c.p, y: c.y, label: 'Table ' + c.id }); return; }
+  const gd = t.closest('[data-goto-doc]'); if (gd) { openEndoDoc(gd.dataset.gotoDoc, { p: +gd.dataset.p, y: +gd.dataset.y }); return; }
+  const rm = t.closest('[data-rmdoc]');
+  if (rm) {
+    if (rm.dataset.armed !== '1') { rm.dataset.armed = '1'; rm.classList.add('armed'); toast('Tap the bin again to remove this document from ' + endoById(endo.sel)?.name); return; }
+    const id = rm.dataset.rmdoc; const rec = await db.get('files', id); if (!rec) return;
+    rec.endorsements = (rec.endorsements || []).filter(x => x !== endo.sel);
+    if (rec.endorsements.length) await db.put('files', id, rec);
+    else { await db.del('files', id); await db.del('analysis', id); await db.del('user', id); }
+    endo.cache.delete(id); toast('Document removed'); renderEndo();
+  }
+});
+$('#p-endo').addEventListener('change', e => { if (e.target.id === 'enFile' && e.target.files.length) { const fs = [...e.target.files]; e.target.value = ''; addEndoDocs(fs, endo.sel); } });
+
 /* ================================================================== OPEN / LIBRARY */
 async function showWelcome(msg) {
   $('#welcome').hidden = false;
   $('#openMsg').innerHTML = msg || '';
   const all = await db.all('files');
-  const files = all.filter(f => !f.value.parent);
+  const files = all.filter(f => !f.value.parent && !(f.value.endorsements || []).length);
   const kids = id => all.filter(f => f.value.parent === id).length;
   const lib = $('#lib');
   lib.hidden = !files.length;
@@ -1950,7 +2190,7 @@ async function openBlob(blob, name, isNew, opts = {}) {
   }
   if (S.pdf) { try { await S.pdf.destroy(); } catch {} }
   const id = pdf.fingerprints[0] + ':' + pdf.numPages;
-  Object.assign(S, { pdf, id, parent: opts.parent || null, name: name.replace(/\.pdf$/i, ''), A: null, backStack: [], rendered: new Set(), textCache: new Map(), terms: [], _l2p: null, _outlineFlat: null, outline: null, tocEntries: [], tocSet: new Set(), indexSet: new Set() });
+  Object.assign(S, { pdf, id, parent: opts.parent || null, subKind: opts.kind || (opts.parent ? 'amendment' : null), subBadge: opts.badge || null, name: name.replace(/\.pdf$/i, ''), A: null, backStack: [], rendered: new Set(), textCache: new Map(), terms: [], _l2p: null, _outlineFlat: null, outline: null, tocEntries: [], tocSet: new Set(), indexSet: new Set() });
   if (isNew) {
     const old = await db.get('files', id);
     await db.put('files', id, { name, size: blob.size, blob: blob instanceof File ? new Blob([blob], { type: 'application/pdf' }) : blob, added: old?.added || Date.now(), opened: Date.now() });
