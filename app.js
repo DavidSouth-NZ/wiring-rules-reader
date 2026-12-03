@@ -2,14 +2,15 @@
 // Everything runs on the device. The PDF is never uploaded.
 import './vendor/polyfills.js';
 import * as pdfjsLib from './vendor/pdf.min.js';
-import { NZ_DATES, TIMELINE, REGS_MODS, TOPICS, BUILT_IN_AMENDMENTS, HIGHLIGHTS } from './changes.js?v=16';
-import { GUIDES } from './guides.js?v=16';
-import { ENDORSEMENTS, ENDORSEMENT_SOURCES, ENDORSEMENTS_UPDATED } from './endorsements.js?v=16';
+import { NZ_DATES, TIMELINE, REGS_MODS, TOPICS, BUILT_IN_AMENDMENTS, HIGHLIGHTS } from './changes.js?v=17';
+import { GUIDES } from './guides.js?v=17';
+import { ENDORSEMENTS, ENDORSEMENT_SOURCES, ENDORSEMENTS_UPDATED } from './endorsements.js?v=17';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.shim.js', import.meta.url).href;
 const STD_FONTS = new URL('./vendor/standard_fonts/', import.meta.url).href;
 const ANALYSIS_VERSION = 10;
-const APP_VERSION = '16 (3 Dec 2026)';
+const DOC_REV = 3;   // endorsement PDFs indexed before this are re-read (2: mixed-case “Table 2.1 — …” captions)
+const APP_VERSION = '17 (3 Dec 2026)';
 const UA = navigator.userAgent || '';
 const IOS = /iP(hone|ad|od)/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const SAFARI = IOS || (/Safari\//.test(UA) && !/Chrome|Chromium|CriOS|FxiOS|Edg\//.test(UA));
@@ -79,8 +80,8 @@ const RX = {
   appendix: /^APPENDIX\s+([A-Z]{1,2})\b\s*(.*)$/,
   clause: /^((?:[A-Z]{1,2})?\d{1,2}(?:\.\d{1,3}){1,6})\s+([A-Z(‘'"“].{1,160})$/,
   appClause: /^([A-Z]\d{1,2})\s+([A-Z][A-Z0-9 ,’'()\-–—/&]{3,})$/,
-  caption: /^(TABLE|FIGURE|Table|Figure)\s+([A-Z]{0,2}\d{1,3}(?:\.\d{1,3})*(?:\s?\([A-Z0-9]{1,2}\))?)(?=\s|$)\s*(.*)$/,
-  leader: /^(.*?)[\s.·…]*(?:(?:\.\s?){2,}|…)[\s.]*(\d{1,4})\s*$/,
+  caption: /^(TABLE|FIGURE|Table|Figure)\s+((?:[A-Z]{1,2}\.?)?\d{1,3}(?:\.\d{1,3})*(?:\s?\([A-Z0-9]{1,2}\))?)(?=\s|$|[—–])\s*(.*)$/,
+  leader: /^(.*?)[\s.·…]*(?:(?:\.\s?){2,}|…)[\s.]*(\d{1,4}|[ivxlc]{1,6})\s*$/,
   trailingPage: /^(.*\S)\s+(\d{1,4})\s*$/
 };
 const REF = String.raw`(?:(?:App(?:endix)?\.?|Tables?|Figures?|Figs?\.?|Sections?|Clauses?)\s+)?(?:[A-Z]{1,2}\d{0,3}(?:\.\d{1,3})*(?:\([a-zA-Z0-9]{1,3}\))?|\d{1,3}(?:\.\d{1,3})+(?:\([a-z0-9]{1,3}\))?)`;
@@ -127,7 +128,10 @@ async function analyse(pdf, onProgress, ckKey) {
     const cut = Math.max(n <= 60 ? 5 : 3, Math.ceil(sample.length * 0.22));
     boil = new Set([...freq].filter(([, c]) => c >= cut).map(([k]) => k));
   }
-  const isBoil = s => { const k = boilKey(s); return k.length >= 8 && boil.has(k); };
+  // cross-references ("Table 2.1", "Clause 3.4") repeat on many pages in tagged PDFs, but they are content, not page furniture
+  const XREF = /^(?:table|figure|clause|section|appendix|equation|item|note|paragraph)s?\s+[a-z]{0,2}[#.\s()a-z]*$/;
+  for (const k of [...boil]) if (XREF.test(k)) boil.delete(k);
+  const isBoil = s => { const k = boilKey(s); return k.length >= 8 && boil.has(k) && !XREF.test(k); };
   const lines = ck ? ck.lines : [], sizes = ck ? ck.sizes : [], labelCand = ck ? ck.labelCand : [];
   // pass 2: every page straight to lines
   for (let i = ck ? ck.next : 0; i < n; i++) {
@@ -155,7 +159,21 @@ async function analyse(pdf, onProgress, ckKey) {
       }
     }
     if (cur) out.push(cur);
-    lines[i] = out.map(l => ({ t: clean(l.t), x: Math.round(l.x * 10) / 10, y: Math.round((l.y - l.fh * 0.95) * 10) / 10, x2: Math.round(l.x2), h: Math.round(l.fh * 1.25 * 10) / 10 })).filter(l => l.t);
+    // tagged PDFs can draw a line's pieces out of order (e.g. a linked "Table 2.1" after "— Title"): join pieces on the same baseline
+    for (let a = 0; a < out.length; a++) {
+      const A = out[a]; if (!A) continue;
+      for (let b = 0; b < out.length; b++) {
+        const B = out[b]; if (!B || b === a || B === A) continue;
+        const fh = Math.min(A.fh, B.fh), gap = B.x - A.x2;
+        if (Math.abs(A.y - B.y) <= fh * 0.55 && gap >= -fh * 0.3 && gap <= fh * 1.5) {
+          A.t += (gap > fh * 0.18 && !/\s$/.test(A.t) && !/^\s/.test(B.t) ? ' ' : '') + B.t; A.x2 = B.x2; A.x = Math.min(A.x, B.x);
+          if (b < a) { out[b] = A; out[a] = null; } else out[b] = null;
+          b = -1;   // look again: more pieces may now fit
+        }
+      }
+    }
+    for (let a = out.length - 1; a >= 0; a--) if (!out[a]) out.splice(a, 1);
+    lines[i] = out.map(l => ({ t: clean(stripMarks(l.t)), x: Math.round(l.x * 10) / 10, y: Math.round((l.y - l.fh * 0.95) * 10) / 10, x2: Math.round(l.x2), h: Math.round(l.fh * 1.25 * 10) / 10 })).filter(l => l.t);
     if (i % 4 === 0) onProgress(0.1 + 0.9 * i / n);
     if (ckKey && i % 50 === 49 && i < n - 1) {
       await db.put('analysis', ckKey, { v: ANALYSIS_VERSION, n, boil: [...boil], lines, sizes, labelCand, next: i + 1 });
@@ -194,15 +212,15 @@ async function analyse(pdf, onProgress, ckKey) {
     let hits = 0;
     for (const l of L) {
       const t = l.t;
-      if (/^CONTENTS$/i.test(t) || /^TABLE OF CONTENTS$/i.test(t)) { mode = 'contents'; started = true; tocPages.add(p); flush(false); continue; }
-      if (/^LIST OF TABLES$/i.test(t)) { mode = 'tables'; started = true; tocPages.add(p); flush(false); continue; }
+      if (/^(?:TABLE OF )?CONTENTS(?:\s+Page)?$/i.test(t)) { mode = 'contents'; started = true; tocPages.add(p); flush(false); continue; }
+      if (/^LIST OF TABLES(?:\s+Page)?$/i.test(t)) { mode = 'tables'; started = true; tocPages.add(p); flush(false); continue; }
       if (/^LIST OF FIGURES$/i.test(t)) { mode = 'figures'; started = true; tocPages.add(p); flush(false); continue; }
       if (!started) continue;
       if (/^(Page|TABLE\s+Page|FIGURE\s+Page|TABLE|FIGURE)$/i.test(t) || /^AS\/NZS\s/.test(t) || /^\d{1,4}\s+AS\/NZS/.test(t)) continue;
       const row = { p, y: l.y, h: l.h, x: l.x, x2: l.x2 };
-      if (mode === 'contents' && /^APPENDI(CES|X)\b/.test(t)) S._apx = true;
+      if (mode === 'contents' && /^APPENDI(CES|X)\b/i.test(t)) S._apx = true;
       let lm = t.match(RX.leader);
-      if (!lm && mode === 'contents' && /^(SECTION\s+\d|APPENDIX\s|(?:[A-Z])?\d{1,2}(?:\.\d+)+\s)/.test(t)) {
+      if (!lm && mode === 'contents' && /^(SECTION\s+\d|Section\s+\d|APPENDIX\s|Appendix\s|(?:[A-Z])?\d{1,2}(?:\.\d+)+\s)/.test(t)) {
         const tm = t.match(RX.trailingPage);
         if (tm && +tm[2] >= lastPg && +tm[2] <= lastPg + 80) lm = tm;
       }
@@ -252,9 +270,10 @@ async function analyse(pdf, onProgress, ckKey) {
       }
       if ((m = t.match(RX.caption))) {
         const upper = m[1] === m[1].toUpperCase();
+        const dashed = /^[—–-]\s*\S/.test(m[3]);   // "Table 2.1 — Title" (newer Standards layout)
         const cont = /\(continued\)|\(cont(?:'|’)?d\)/i.test(m[3]);
-        const title = clean(m[3].replace(/\(continued\)/i, '')) || nextCaps(L, j);
-        if (!upper && !(isCapsLine(title) && title.length > 3)) continue;
+        const title = clean(m[3].replace(/\(continued\)/i, '').replace(/^[—–-]\s*/, '')) || nextCaps(L, j);
+        if (!upper && !dashed && !(isCapsLine(title) && title.length > 3)) continue;
         const id = m[2].replace(/\s+/g, '');
         const map = /^t/i.test(m[1]) ? tables : figures;
         if (!map[id]) { if (!cont || true) map[id] = { p, y, title: titleCase(title), last: p, cont }; }
@@ -311,9 +330,12 @@ async function analyse(pdf, onProgress, ckKey) {
     }
   }
   return {
-    v: ANALYSIS_VERSION, n, sizes, labels, lines, tocPages: [...tocPages], indexPages: [...indexPages],
+    v: ANALYSIS_VERSION, docRev: DOC_REV, n, sizes, labels, lines, tocPages: [...tocPages], indexPages: [...indexPages],
     toc, tableList, figList, clauses, sections, appendices, tables, figures, heads, index
   };
+}
+function stripMarks(t) {   // amended-text markers in newer Standards PDFs come through as # … $ or %
+  return t.replace(/(^|[\s(“"])[#%](?=[\w(“"])/g, '$1').replace(/([\w).,;:”"])\$(?=\s|$|[.,;:)”"])/g, '$1');
 }
 function boilKey(s) { return clean(s).toLowerCase().replace(/\d+/g, '#'); }
 function localAgrees(labels, i, off, strict) {
@@ -322,7 +344,7 @@ function localAgrees(labels, i, off, strict) {
   return strict ? tot >= 2 && ok === tot : tot === 0 || ok >= Math.ceil(tot / 2);
 }
 function startsEntry(t, mode) {
-  if (/^(SECTION|APPENDIX|APPENDICES|PREFACE|FOREWORD|INDEX|Part\s+\d|PART\s+\d)\b/.test(t)) return true;
+  if (/^(SECTION|APPENDIX|APPENDICES|PREFACE|FOREWORD|INDEX|BIBLIOGRAPHY|Part\s+\d|PART\s+\d)\b/.test(t) || /^(Section\s+\d|Appendix\s+[A-Z]\b|Preface|Foreword|Bibliography|Index|Amendment control)/.test(t)) return true;
   if (/^(?:[A-Z]{1,2})?\d{1,2}(?:\.\d+)+\s/.test(t)) return true;
   if (mode !== 'contents' && /^[A-Z]{1,2}\d{1,3}(?:\([A-Z]\))?\s/.test(t)) return true;
   if (mode !== 'contents' && /^\d{1,2}(?:\.\d+)?(?:\([A-Z]\))?\s/.test(t)) return true;
@@ -335,8 +357,8 @@ function parseTocEntry(text, page, mode) {
     if ((m = text.match(/^((?:[A-Z]{1,2})?\d{1,3}(?:\.\d{1,3})?(?:\s?\([A-Z0-9]{1,2}\))?)\s+(.+)$/))) return { id: m[1].replace(/\s+/g, ''), title: titleCase(m[2]), page };
     return null;
   }
-  if ((m = text.match(/^SECTION\s+(\d{1,2})\s+(.+)$/))) return { kind: 'section', id: m[1], title: titleCase(m[2]), page, level: 0 };
-  if ((m = text.match(/^APPENDIX\s+([A-Z]{1,2})\s+(.+)$/)) || (S._apx && (m = text.match(/^([A-Z])\s+([A-Z][A-Z].+)$/)))) return { kind: 'appendix', id: m[1], title: titleCase(m[2]), page, level: 0 };
+  if ((m = text.match(/^(?:SECTION|Section)\s+(\d{1,2})\s+(.+)$/))) return { kind: 'section', id: m[1], title: titleCase(m[2]), page, level: 0 };
+  if ((m = text.match(/^(?:APPENDIX|Appendix)\s+([A-Z]{1,2})\s+(?:\((?:normative|informative)\)\s*)?(.+)$/)) || (S._apx && (m = text.match(/^([A-Z])\s+([A-Z][A-Z].+)$/)))) return { kind: 'appendix', id: m[1], title: titleCase(m[2]), page, level: 0 };
   if ((m = text.match(/^((?:[A-Z]{1,2})?\d{1,2}(?:\.\d{1,3})+)\s+(.+)$/))) return { kind: 'clause', id: m[1], title: titleCase(m[2]), page, level: Math.min(3, m[1].split('.').length - 1) };
   return { kind: 'front', id: '', title: titleCase(text), page, level: 0 };
 }
@@ -1920,9 +1942,30 @@ async function endoDocs(eid) {
   const all = await db.all('files');
   return all.filter(f => (f.value.endorsements || []).includes(eid)).map(f => ({ id: f.key, ...f.value })).sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name));
 }
+const endoReindexing = new Map();
+function reindexEndoDoc(id) {
+  if (endoReindexing.has(id)) return endoReindexing.get(id);
+  const job = (async () => {
+    const rec = await db.get('files', id); if (!rec?.blob) return null;
+    const say = t => { const b = $('#enStatus'); if (b) b.textContent = t; else if (t) toast(t, 4000); };
+    const name = rec.title || rec.name;
+    let pdf; const savedApx = S._apx;
+    try {
+      pdf = await pdfjsLib.getDocument(pdfOpts(new Uint8Array(await rec.blob.arrayBuffer()))).promise;
+      const A = await analyse(pdf, f => say(`Updating ${name}… ${Math.round(f * 100)}%`), id + ':partial');
+      await db.put('analysis', id, A); db.del('analysis', id + ':partial');
+      if (!rec.title || rec.title === fileTitle(rec.name)) { rec.title = await pdfTitle(pdf, A, rec.name); await db.put('files', id, rec); }
+      say(''); return A;
+    } catch (e) { diag('endorsement reindex', e); say(''); return null; }
+    finally { S._apx = savedApx; pdf?.destroy(); endoReindexing.delete(id); }
+  })();
+  endoReindexing.set(id, job); return job;
+}
 async function endoAnalysis(id) {
   if (endo.cache.has(id)) return endo.cache.get(id);
-  const A = await db.get('analysis', id); if (!A) return null;
+  let A = await db.get('analysis', id);
+  if (!A || A.v !== ANALYSIS_VERSION || (A.docRev || 1) < DOC_REV) A = await reindexEndoDoc(id) || A;
+  if (!A) return null;
   const pageText = A.lines.map(L => L.map(l => norm1(l.t)).join(' ') + ' ');
   const lineStarts = A.lines.map(L => { let n = 0; return L.map(l => { const st = n; n += norm1(l.t).length + 1; return st; }); });
   const v = { A, pageText, lineStarts, contents: docContents(A), tables: docTables(A) };
@@ -1938,8 +1981,17 @@ function docTitle(A, filename) {
       return clean(m[1].replace(/\s+/g, ' ') + (title ? ' — ' + titleCase(title) : '')).slice(0, 120);
     }
   }
-  return filename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ');
+  return fileTitle(filename);
 }
+async function pdfTitle(pdf, A, filename) {
+  try {
+    const info = (await pdf.getMetadata())?.info || {};
+    const t = clean(String(info.Title || '')), sub = clean(String(info.Subject || ''));
+    if (/^(?:AS\/NZS|AS|NZS|IEC|ISO|SNZ|SAA)\b.*\d/.test(t) && t.length < 60) return (t + (sub && sub.length < 140 ? ' — ' + sub : '')).slice(0, 160);
+  } catch {}
+  return docTitle(A, filename);
+}
+const fileTitle = name => name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ');
 function docPageOf(A, label) { const i = (A.labels || []).indexOf(String(label)); if (i >= 0) return i; const n = +label; return Number.isInteger(n) && n >= 1 && n <= A.n ? n - 1 : 0; }
 function docContents(A) {
   const out = [];
@@ -2032,9 +2084,10 @@ async function addEndoDocs(files, eid) {
     try { A = await analyse(pdf, f => say(`Indexing ${file.name}… ${Math.round(f * 100)}%`), id + ':partial'); }
     catch (e) { diag('endorsement index', e); toast('Indexing stopped: ' + (e?.message || e)); pdf.destroy(); continue; }
     finally { S._apx = savedApx; }
+    const title = await pdfTitle(pdf, A, file.name);
     pdf.destroy();
     await db.put('analysis', id, A); db.del('analysis', id + ':partial');
-    await db.put('files', id, { name: file.name, size: file.size, blob: new Blob([file], { type: 'application/pdf' }), added: Date.now(), endorsements: [eid], title: docTitle(A, file.name) });
+    await db.put('files', id, { name: file.name, size: file.size, blob: new Blob([file], { type: 'application/pdf' }), added: Date.now(), endorsements: [eid], title });
     endo.cache.delete(id); n++;
   }
   say('');
